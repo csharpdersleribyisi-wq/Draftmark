@@ -1,0 +1,6 @@
+{
+  "name": "Draftmark",
+  "description": "Freelance invoice generator and tracker with live print-ready preview, PDF export, and Draft, Sent, and Paid status tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
