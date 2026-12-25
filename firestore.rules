@@ -31,6 +31,18 @@ service cloud.firestore {
       return c in ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'];
     }
 
+    function isValidTemplate(t) {
+      return t in ['classic', 'modern', 'editorial'];
+    }
+
+    function isValidHexColor(c) {
+      return c is string && c.size() == 7 && c.matches('^#[0-9A-Fa-f]{6}$');
+    }
+
+    function isValidPaymentMethod(m) {
+      return m in ['', 'bank_transfer', 'card', 'check', 'cash', 'paypal', 'other'];
+    }
+
     // Validation Blueprint: BusinessProfile
     function isValidBusinessProfile(data) {
       return data.keys().hasAll([
@@ -41,7 +53,7 @@ service cloud.firestore {
       && data.keys().hasOnly([
         'ownerId', 'businessName', 'senderName', 'email', 'phone',
         'address', 'taxId', 'paymentInstructions', 'defaultCurrency',
-        'defaultTaxRate', 'updatedAt'
+        'defaultTaxRate', 'defaultTemplate', 'defaultAccentColor', 'updatedAt'
       ])
       && isValidId(data.ownerId)
       && data.ownerId == request.auth.uid
@@ -55,6 +67,29 @@ service cloud.firestore {
       && isValidCurrency(data.defaultCurrency)
       && (data.defaultTaxRate is int || data.defaultTaxRate is float)
       && data.defaultTaxRate >= 0 && data.defaultTaxRate <= 100
+      && (!('defaultTemplate' in data) || isValidTemplate(data.defaultTemplate))
+      && (!('defaultAccentColor' in data) || isValidHexColor(data.defaultAccentColor))
+      && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Client
+    function isValidClient(data) {
+      return data.keys().hasAll([
+        'ownerId', 'name', 'company', 'email', 'phone', 'address', 'taxId', 'notes', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'name', 'company', 'email', 'phone', 'address', 'taxId', 'notes', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.name is string && data.name.size() <= 120
+      && data.company is string && data.company.size() <= 120
+      && data.email is string && data.email.size() <= 160
+      && data.phone is string && data.phone.size() <= 40
+      && data.address is string && data.address.size() <= 300
+      && data.taxId is string && data.taxId.size() <= 60
+      && data.notes is string && data.notes.size() <= 500
+      && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
 
@@ -70,6 +105,8 @@ service cloud.firestore {
       ])
       && data.keys().hasOnly([
         'ownerId', 'invoiceNumber', 'status', 'currency', 'issueDate', 'dueDate',
+        'paidDate', 'paymentMethod', 'paymentReference',
+        'template', 'accentColor', 'clientId',
         'senderName', 'senderEmail', 'senderAddress', 'senderTaxId',
         'clientName', 'clientCompany', 'clientEmail', 'clientAddress',
         'discountType', 'discountValue', 'taxRate',
@@ -84,6 +121,12 @@ service cloud.firestore {
       && isValidCurrency(data.currency)
       && data.issueDate is string && data.issueDate.size() == 10 && data.issueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
       && data.dueDate is string && data.dueDate.size() == 10 && data.dueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+      && (!('paidDate' in data) || (data.paidDate is string && (data.paidDate == '' || (data.paidDate.size() == 10 && data.paidDate.matches('^\\d{4}-\\d{2}-\\d{2}$')))))
+      && (!('paymentMethod' in data) || isValidPaymentMethod(data.paymentMethod))
+      && (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() <= 80))
+      && (!('template' in data) || isValidTemplate(data.template))
+      && (!('accentColor' in data) || isValidHexColor(data.accentColor))
+      && (!('clientId' in data) || (data.clientId is string && data.clientId.size() <= 128 && (data.clientId == '' || isValidId(data.clientId))))
       && data.senderName is string && data.senderName.size() <= 120
       && data.senderEmail is string && data.senderEmail.size() <= 160
       && data.senderAddress is string && data.senderAddress.size() <= 300
@@ -144,9 +187,30 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'businessName', 'senderName', 'email', 'phone',
           'address', 'taxId', 'paymentInstructions', 'defaultCurrency',
-          'defaultTaxRate', 'updatedAt'
+          'defaultTaxRate', 'defaultTemplate', 'defaultAccentColor', 'updatedAt'
         ]);
       allow delete: if isOwner(userId) && isValidId(profileId);
+    }
+
+    // Collection: Clients (PII-isolated under owner path)
+    match /users/{userId}/clients/{clientId} {
+      allow get: if isOwner(userId) && isValidId(clientId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(clientId)
+        && isValidClient(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(clientId)
+        && isValidClient(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'company', 'email', 'phone', 'address', 'taxId', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(clientId);
     }
 
     // Collection: Invoices
@@ -173,6 +237,7 @@ service cloud.firestore {
             && incoming().status == existing().status
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'invoiceNumber', 'currency', 'issueDate', 'dueDate',
+              'template', 'accentColor', 'clientId',
               'senderName', 'senderEmail', 'senderAddress', 'senderTaxId',
               'clientName', 'clientCompany', 'clientEmail', 'clientAddress',
               'discountType', 'discountValue', 'taxRate',
@@ -192,11 +257,13 @@ service cloud.firestore {
             && incoming().status == 'draft'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
-          // Action 4: Mark sent as paid (terminal state)
+          // Action 4: Mark sent as paid with optional payment log (terminal state)
           || (
             existing().status == 'sent'
             && incoming().status == 'paid'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paidDate', 'paymentMethod', 'paymentReference', 'updatedAt'
+            ])
           )
         );
       allow delete: if isOwner(userId) && isValidId(invoiceId);

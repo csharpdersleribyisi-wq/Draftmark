@@ -2,7 +2,7 @@
   "entities": {
     "BusinessProfile": {
       "title": "BusinessProfile",
-      "description": "Default freelancer business details, contact info, and invoicing preferences.",
+      "description": "Default freelancer business details, contact info, branding, and invoicing preferences.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -45,6 +45,15 @@
         "defaultTaxRate": {
           "type": "number"
         },
+        "defaultTemplate": {
+          "type": "string",
+          "enum": ["classic", "modern", "editorial"]
+        },
+        "defaultAccentColor": {
+          "type": "string",
+          "maxLength": 7,
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -64,9 +73,69 @@
         "updatedAt"
       ]
     },
+    "Client": {
+      "title": "Client",
+      "description": "Reusable freelance client billing record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "company": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "taxId": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "company",
+        "email",
+        "phone",
+        "address",
+        "taxId",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "Invoice": {
       "title": "Invoice",
-      "description": "Freelance invoice header, client details, tax/discount configuration, financial summary, and status.",
+      "description": "Freelance invoice header, client details, branding, tax/discount configuration, financial summary, payment log, and status.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -96,6 +165,31 @@
           "type": "string",
           "maxLength": 10,
           "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "paidDate": {
+          "type": "string",
+          "maxLength": 10
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["", "bank_transfer", "card", "check", "cash", "paypal", "other"]
+        },
+        "paymentReference": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "template": {
+          "type": "string",
+          "enum": ["classic", "modern", "editorial"]
+        },
+        "accentColor": {
+          "type": "string",
+          "maxLength": 7,
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "clientId": {
+          "type": "string",
+          "maxLength": 128
         },
         "senderName": {
           "type": "string",
@@ -256,7 +350,11 @@
   "firestore": {
     "/users/{userId}/profile/{profileId}": {
       "schema": { "$ref": "#/entities/BusinessProfile" },
-      "description": "User's private freelancer business profile and default invoicing settings."
+      "description": "User's private freelancer business profile, branding, and default invoicing settings."
+    },
+    "/users/{userId}/clients/{clientId}": {
+      "schema": { "$ref": "#/entities/Client" },
+      "description": "User-owned reusable client directory records."
     },
     "/users/{userId}/invoices/{invoiceId}": {
       "schema": { "$ref": "#/entities/Invoice" },

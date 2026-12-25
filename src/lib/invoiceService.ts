@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -17,6 +18,7 @@ import {
   addDaysIso,
   BusinessProfile,
   clampString,
+  ClientRecord,
   computeInvoiceTotals,
   createDefaultBusinessProfile,
   CurrencyCode,
@@ -25,12 +27,17 @@ import {
   InvoiceData,
   InvoiceStatus,
   LineItem,
+  PaymentDetails,
+  sanitizeAccentColor,
   sanitizeInvoiceNumber,
+  sanitizePaymentMethod,
+  sanitizeTemplate,
   SCHEMA_LIMITS,
 } from '../types/invoice';
 
 const LOCAL_INVOICES_KEY = 'draftmark_local_invoices_v1';
 const LOCAL_PROFILE_KEY = 'draftmark_local_profile_v1';
+const LOCAL_CLIENTS_KEY = 'draftmark_local_clients_v1';
 const LOCAL_SEEDED_KEY = 'draftmark_local_seeded_v1';
 
 function timestampToIso(ts: unknown): string {
@@ -43,6 +50,11 @@ function timestampToIso(ts: unknown): string {
 
 function sanitizeDate(value: string, fallback: string): string {
   return SCHEMA_LIMITS.DATE_PATTERN.test(value) ? value : fallback;
+}
+
+function sanitizeOptionalDate(value: string | undefined): string {
+  if (!value) return '';
+  return SCHEMA_LIMITS.DATE_PATTERN.test(value) ? value : '';
 }
 
 function sanitizeCurrency(c: CurrencyCode): CurrencyCode {
@@ -74,6 +86,11 @@ export function sanitizeInvoiceForStorage(invoice: InvoiceData) {
       ? Math.min(100, Math.max(0, Number(invoice.discountValue) || 0))
       : Math.max(0, Number(invoice.discountValue) || 0);
 
+  const safeClientId =
+    invoice.clientId && SCHEMA_LIMITS.ID_PATTERN.test(invoice.clientId)
+      ? invoice.clientId.slice(0, 128)
+      : '';
+
   return {
     normalizedItems: totals.items,
     headerPayload: {
@@ -81,6 +98,9 @@ export function sanitizeInvoiceForStorage(invoice: InvoiceData) {
       currency,
       issueDate: sanitizeDate(invoice.issueDate, today),
       dueDate: sanitizeDate(invoice.dueDate, addDaysIso(today, 30)),
+      template: sanitizeTemplate(invoice.template),
+      accentColor: sanitizeAccentColor(invoice.accentColor),
+      clientId: safeClientId,
       senderName: clampString(invoice.senderName, SCHEMA_LIMITS.MAX_LENGTHS.senderName),
       senderEmail: clampString(invoice.senderEmail, SCHEMA_LIMITS.MAX_LENGTHS.senderEmail),
       senderAddress: clampString(invoice.senderAddress, SCHEMA_LIMITS.MAX_LENGTHS.senderAddress),
@@ -106,7 +126,7 @@ export function sanitizeInvoiceForStorage(invoice: InvoiceData) {
 export async function fetchInvoices(uid: string): Promise<InvoiceData[]> {
   const path = `users/${uid}/invoices`;
   try {
-    const q = query(collection(db, path), where('ownerId', '==', uid), limit(50));
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(100));
     const snapshot = await getDocs(q);
     const list: InvoiceData[] = snapshot.docs.map((d) => {
       const data = d.data();
@@ -117,6 +137,12 @@ export async function fetchInvoices(uid: string): Promise<InvoiceData[]> {
         currency: (data.currency as CurrencyCode) ?? 'USD',
         issueDate: String(data.issueDate ?? getTodayIso()),
         dueDate: String(data.dueDate ?? getTodayIso()),
+        paidDate: sanitizeOptionalDate(data.paidDate ? String(data.paidDate) : ''),
+        paymentMethod: sanitizePaymentMethod(data.paymentMethod ? String(data.paymentMethod) : ''),
+        paymentReference: String(data.paymentReference ?? ''),
+        template: sanitizeTemplate(data.template ? String(data.template) : undefined),
+        accentColor: sanitizeAccentColor(data.accentColor ? String(data.accentColor) : undefined),
+        clientId: String(data.clientId ?? ''),
         senderName: String(data.senderName ?? ''),
         senderEmail: String(data.senderEmail ?? ''),
         senderAddress: String(data.senderAddress ?? ''),
@@ -180,7 +206,8 @@ export async function transitionInvoiceStatus(
   uid: string,
   invoiceId: string,
   fromStatus: InvoiceStatus,
-  toStatus: InvoiceStatus
+  toStatus: InvoiceStatus,
+  payment?: PaymentDetails
 ): Promise<void> {
   if (fromStatus === toStatus) return;
   if (fromStatus === 'paid') return;
@@ -188,10 +215,21 @@ export async function transitionInvoiceStatus(
   const docPath = `users/${uid}/invoices/${invoiceId}`;
   try {
     const ref = doc(db, 'users', uid, 'invoices', invoiceId);
-    if (fromStatus === 'draft' && toStatus === 'paid') {
-      // Follow strict state sequence: draft -> sent -> paid
-      await updateDoc(ref, { status: 'sent', updatedAt: serverTimestamp() });
-      await updateDoc(ref, { status: 'paid', updatedAt: serverTimestamp() });
+    if (toStatus === 'paid') {
+      const paymentPayload = {
+        status: 'paid',
+        paidDate: sanitizeOptionalDate(payment?.paidDate) || getTodayIso(),
+        paymentMethod: sanitizePaymentMethod(payment?.paymentMethod),
+        paymentReference: clampString(
+          payment?.paymentReference || '',
+          SCHEMA_LIMITS.MAX_LENGTHS.paymentReference
+        ),
+        updatedAt: serverTimestamp(),
+      };
+      if (fromStatus === 'draft') {
+        await updateDoc(ref, { status: 'sent', updatedAt: serverTimestamp() });
+      }
+      await updateDoc(ref, paymentPayload);
     } else {
       await updateDoc(ref, { status: toStatus, updatedAt: serverTimestamp() });
     }
@@ -219,6 +257,9 @@ export async function saveInvoiceWithItems(
       batch.set(invoiceRef, {
         ownerId: uid,
         status: 'draft',
+        paidDate: '',
+        paymentMethod: '',
+        paymentReference: '',
         ...headerPayload,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -267,7 +308,11 @@ export async function saveInvoiceWithItems(
 
     const currentStatusInDb: InvoiceStatus = isNew ? 'draft' : previousSavedStatus ?? invoice.status;
     if (currentStatusInDb !== invoice.status) {
-      await transitionInvoiceStatus(uid, safeId, currentStatusInDb, invoice.status);
+      await transitionInvoiceStatus(uid, safeId, currentStatusInDb, invoice.status, {
+        paidDate: invoice.paidDate || getTodayIso(),
+        paymentMethod: invoice.paymentMethod || '',
+        paymentReference: invoice.paymentReference || '',
+      });
     }
 
     const nowIso = new Date().toISOString();
@@ -275,6 +320,9 @@ export async function saveInvoiceWithItems(
       ...invoice,
       id: safeId,
       ...headerPayload,
+      paidDate: invoice.status === 'paid' ? invoice.paidDate || getTodayIso() : invoice.paidDate || '',
+      paymentMethod: invoice.paymentMethod || '',
+      paymentReference: invoice.paymentReference || '',
       items: normalizedItems,
       createdAt: invoice.createdAt ?? nowIso,
       updatedAt: nowIso,
@@ -299,6 +347,87 @@ export async function deleteInvoiceFromCloud(uid: string, invoiceId: string): Pr
   }
 }
 
+// Clients CRUD
+export async function fetchClients(uid: string): Promise<ClientRecord[]> {
+  const path = `users/${uid}/clients`;
+  try {
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(100));
+    const snapshot = await getDocs(q);
+    const list: ClientRecord[] = snapshot.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        name: String(data.name ?? ''),
+        company: String(data.company ?? ''),
+        email: String(data.email ?? ''),
+        phone: String(data.phone ?? ''),
+        address: String(data.address ?? ''),
+        taxId: String(data.taxId ?? ''),
+        notes: String(data.notes ?? ''),
+        createdAt: timestampToIso(data.createdAt),
+        updatedAt: timestampToIso(data.updatedAt),
+      };
+    });
+    list.sort((a, b) => (a.company || a.name).localeCompare(b.company || b.name));
+    return list;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveClientToCloud(
+  uid: string,
+  client: ClientRecord,
+  isNew: boolean
+): Promise<ClientRecord> {
+  const safeId = SCHEMA_LIMITS.ID_PATTERN.test(client.id) ? client.id : generateId('cli');
+  const path = `users/${uid}/clients/${safeId}`;
+  const clean = {
+    name: clampString(client.name, SCHEMA_LIMITS.MAX_LENGTHS.clientName),
+    company: clampString(client.company, SCHEMA_LIMITS.MAX_LENGTHS.clientCompany),
+    email: clampString(client.email, SCHEMA_LIMITS.MAX_LENGTHS.clientEmail),
+    phone: clampString(client.phone, SCHEMA_LIMITS.MAX_LENGTHS.phone),
+    address: clampString(client.address, SCHEMA_LIMITS.MAX_LENGTHS.clientAddress),
+    taxId: clampString(client.taxId, SCHEMA_LIMITS.MAX_LENGTHS.senderTaxId),
+    notes: clampString(client.notes, SCHEMA_LIMITS.MAX_LENGTHS.clientNotes),
+  };
+
+  try {
+    const ref = doc(db, 'users', uid, 'clients', safeId);
+    if (isNew) {
+      await setDoc(ref, {
+        ownerId: uid,
+        ...clean,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        ...clean,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    const nowIso = new Date().toISOString();
+    return {
+      id: safeId,
+      ...clean,
+      createdAt: client.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (error) {
+    handleFirestoreError(error, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteClientFromCloud(uid: string, clientId: string): Promise<void> {
+  const path = `users/${uid}/clients/${clientId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'clients', clientId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function fetchBusinessProfile(uid: string): Promise<BusinessProfile | null> {
   const path = `users/${uid}/profile/business`;
   try {
@@ -315,6 +444,10 @@ export async function fetchBusinessProfile(uid: string): Promise<BusinessProfile
       paymentInstructions: String(data.paymentInstructions ?? ''),
       defaultCurrency: sanitizeCurrency((data.defaultCurrency as CurrencyCode) ?? 'USD'),
       defaultTaxRate: Number(data.defaultTaxRate ?? 0),
+      defaultTemplate: sanitizeTemplate(data.defaultTemplate ? String(data.defaultTemplate) : undefined),
+      defaultAccentColor: sanitizeAccentColor(
+        data.defaultAccentColor ? String(data.defaultAccentColor) : undefined
+      ),
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
@@ -336,6 +469,8 @@ export async function saveBusinessProfile(uid: string, profile: BusinessProfile)
     ),
     defaultCurrency: sanitizeCurrency(profile.defaultCurrency),
     defaultTaxRate: Math.min(100, Math.max(0, Number(profile.defaultTaxRate) || 0)),
+    defaultTemplate: sanitizeTemplate(profile.defaultTemplate),
+    defaultAccentColor: sanitizeAccentColor(profile.defaultAccentColor),
   };
 
   try {
@@ -360,15 +495,57 @@ export async function saveBusinessProfile(uid: string, profile: BusinessProfile)
 }
 
 // Local Workspace Persistence (before Google Sign-In)
+function createInitialSampleClients(): ClientRecord[] {
+  const nowIso = new Date().toISOString();
+  return [
+    {
+      id: 'sample_cli_kestrel',
+      name: 'Claire Takahashi',
+      company: 'Kestrel Robotics',
+      email: 'ap@kestrelrobotics.io',
+      phone: '+1 (206) 555-0148',
+      address: '2100 Westlake Ave N\nSeattle, WA 98109',
+      taxId: '',
+      notes: 'Net 30 preferred. Send PDF to AP alias.',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: 'sample_cli_halcyon',
+      name: 'David Alverez',
+      company: 'Halcyon FinTech',
+      email: 'finance@halcyonpay.com',
+      phone: '+1 (212) 555-0173',
+      address: '750 Lexington Ave, Fl 14\nNew York, NY 10022',
+      taxId: '',
+      notes: 'Quarterly UX retainer client.',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+    {
+      id: 'sample_cli_vespera',
+      name: 'Hannah Lindqvist',
+      company: 'Vespera BioLabs',
+      email: 'accounts@vesperabio.org',
+      phone: '+1 (617) 555-0129',
+      address: '400 Technology Square\nCambridge, MA 02139',
+      taxId: '',
+      notes: 'Direct ACH settlement.',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  ];
+}
+
 function createInitialSampleInvoices(profile: BusinessProfile): InvoiceData[] {
   const today = getTodayIso();
-
   const buildSample = (
     id: string,
     invoiceNumber: string,
     status: InvoiceStatus,
     issueOffsetDays: number,
     dueOffsetDays: number,
+    clientId: string,
     clientName: string,
     clientCompany: string,
     clientEmail: string,
@@ -376,7 +553,10 @@ function createInitialSampleInvoices(profile: BusinessProfile): InvoiceData[] {
     itemsRaw: Array<{ description: string; quantity: number; rate: number }>,
     discountType: 'percent' | 'fixed',
     discountValue: number,
-    taxRate: number
+    taxRate: number,
+    paidDate = '',
+    paymentMethod: InvoiceData['paymentMethod'] = '',
+    paymentReference = ''
   ): InvoiceData => {
     const issueDate = addDaysIso(today, issueOffsetDays);
     const dueDate = addDaysIso(today, dueOffsetDays);
@@ -396,6 +576,12 @@ function createInitialSampleInvoices(profile: BusinessProfile): InvoiceData[] {
       currency: 'USD',
       issueDate,
       dueDate,
+      paidDate,
+      paymentMethod,
+      paymentReference,
+      template: profile.defaultTemplate || 'classic',
+      accentColor: profile.defaultAccentColor || '#1D4ED8',
+      clientId,
       senderName: profile.businessName,
       senderEmail: profile.email,
       senderAddress: profile.address,
@@ -427,6 +613,7 @@ function createInitialSampleInvoices(profile: BusinessProfile): InvoiceData[] {
       'draft',
       0,
       30,
+      'sample_cli_kestrel',
       'Claire Takahashi',
       'Kestrel Robotics',
       'ap@kestrelrobotics.io',
@@ -445,6 +632,7 @@ function createInitialSampleInvoices(profile: BusinessProfile): InvoiceData[] {
       'sent',
       -12,
       18,
+      'sample_cli_halcyon',
       'David Alverez',
       'Halcyon FinTech',
       'finance@halcyonpay.com',
@@ -463,6 +651,7 @@ function createInitialSampleInvoices(profile: BusinessProfile): InvoiceData[] {
       'paid',
       -34,
       -4,
+      'sample_cli_vespera',
       'Hannah Lindqvist',
       'Vespera BioLabs',
       'accounts@vesperabio.org',
@@ -473,7 +662,52 @@ function createInitialSampleInvoices(profile: BusinessProfile): InvoiceData[] {
       ],
       'percent',
       5,
-      0
+      0,
+      addDaysIso(today, -10),
+      'bank_transfer',
+      'ACH-88412'
+    ),
+    buildSample(
+      'sample_inv_13',
+      'INV-2026-013',
+      'paid',
+      -68,
+      -38,
+      'sample_cli_halcyon',
+      'David Alverez',
+      'Halcyon FinTech',
+      'finance@halcyonpay.com',
+      '750 Lexington Ave, Fl 14\nNew York, NY 10022',
+      [
+        { description: 'Product Architecture Discovery & Wireframes', quantity: 20, rate: 145 },
+      ],
+      'percent',
+      0,
+      0,
+      addDaysIso(today, -45),
+      'bank_transfer',
+      'ACH-87104'
+    ),
+    buildSample(
+      'sample_inv_12',
+      'INV-2026-012',
+      'paid',
+      -96,
+      -66,
+      'sample_cli_kestrel',
+      'Claire Takahashi',
+      'Kestrel Robotics',
+      'ap@kestrelrobotics.io',
+      '2100 Westlake Ave N\nSeattle, WA 98109',
+      [
+        { description: 'Marketing Site Refresh & Motion Specs', quantity: 1, rate: 3400 },
+      ],
+      'percent',
+      0,
+      8.5,
+      addDaysIso(today, -74),
+      'card',
+      'STR-9921'
     ),
   ];
 }
@@ -498,12 +732,46 @@ export function saveLocalProfile(profile: BusinessProfile): void {
   }
 }
 
+export function loadLocalClients(): ClientRecord[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_CLIENTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+    const samples = createInitialSampleClients();
+    localStorage.setItem(LOCAL_CLIENTS_KEY, JSON.stringify(samples));
+    return samples;
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+export function saveLocalClients(clients: ClientRecord[]): void {
+  try {
+    localStorage.setItem(LOCAL_CLIENTS_KEY, JSON.stringify(clients));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function loadLocalInvoices(): InvoiceData[] {
   try {
     const raw = localStorage.getItem(LOCAL_INVOICES_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) {
+        return parsed.map((inv: Partial<InvoiceData>) => ({
+          ...inv,
+          paidDate: inv.paidDate ?? '',
+          paymentMethod: inv.paymentMethod ?? '',
+          paymentReference: inv.paymentReference ?? '',
+          template: sanitizeTemplate(inv.template),
+          accentColor: sanitizeAccentColor(inv.accentColor),
+          clientId: inv.clientId ?? '',
+        })) as InvoiceData[];
+      }
     }
     if (!localStorage.getItem(LOCAL_SEEDED_KEY)) {
       const samples = createInitialSampleInvoices(loadLocalProfile());
